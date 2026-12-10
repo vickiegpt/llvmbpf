@@ -28,8 +28,10 @@
 #include <llvm/Config/llvm-config.h>
 #if LLVM_VERSION_MAJOR >= 16
 #include <llvm/TargetParser/Host.h>
+#include <llvm/TargetParser/Triple.h>
 #else
 #include <llvm/Support/Host.h>
+#include <llvm/ADT/Triple.h>
 #endif
 #include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/SourceMgr.h>
@@ -195,6 +197,22 @@ struct spin_lock_guard {
 	}
 };
 
+// Target CPU/features override. When BPFTIME_LLVM_CPU / BPFTIME_LLVM_FEATURES
+// are set (e.g. by the bpftime APX backend), all JIT/AOT compilations use
+// them; otherwise fall back to host defaults.
+static std::pair<std::string, std::string> get_target_cpu_and_features()
+{
+	const char *cpu_env = ::getenv("BPFTIME_LLVM_CPU");
+	const char *feat_env = ::getenv("BPFTIME_LLVM_FEATURES");
+	std::string cpu = cpu_env && cpu_env[0] ? cpu_env : "";
+	std::string features = feat_env && feat_env[0] ? feat_env : "";
+	if (cpu.empty()) {
+		auto host_cpu = llvm::sys::getHostCPUName();
+		cpu = host_cpu.empty() ? "generic" : std::string(host_cpu);
+	}
+	return { cpu, features };
+}
+
 static void optimizeModule(llvm::Module &M)
 {
 	// std::cout << "LLVM_VERSION_MAJOR: " << LLVM_VERSION_MAJOR <<
@@ -304,18 +322,23 @@ std::vector<uint8_t> llvm_bpf_jit_context::do_aot_compile(
 	SPDLOG_DEBUG("AOT: start");
 	if (auto module = generateModule(extFuncNames, lddwHelpers, false);
 	    module) {
-		auto defaultTargetTriple = llvm::sys::getDefaultTargetTriple();
-		SPDLOG_DEBUG("AOT: target triple: {}", defaultTargetTriple);
+		auto defaultTargetTripleStr = llvm::sys::getDefaultTargetTriple();
+		llvm::Triple defaultTargetTriple(defaultTargetTripleStr);
+		SPDLOG_DEBUG("AOT: target triple: {}", defaultTargetTripleStr);
 		return module->withModuleDo([&](auto &module)
 						    -> std::vector<uint8_t> {
 			if (print_ir) {
 				module.print(llvm::outs(), nullptr);
 			}
 			optimizeModule(module);
+#if LLVM_VERSION_MAJOR >= 22
 			module.setTargetTriple(defaultTargetTriple);
+#else
+			module.setTargetTriple(defaultTargetTripleStr);
+#endif
 			std::string error;
 			auto target = TargetRegistry::lookupTarget(
-				defaultTargetTriple, error);
+				defaultTargetTripleStr, error);
 			if (!target) {
 				SPDLOG_ERROR(
 					"AOT: Failed to get local target: {}",
@@ -323,9 +346,19 @@ std::vector<uint8_t> llvm_bpf_jit_context::do_aot_compile(
 				throw std::runtime_error(
 					"Unable to get local target");
 			}
+			auto [aot_cpu, aot_features] =
+				get_target_cpu_and_features();
+#if LLVM_VERSION_MAJOR >= 22
 			auto targetMachine = target->createTargetMachine(
-				defaultTargetTriple, "generic", "",
-				TargetOptions(), Reloc::PIC_);
+				defaultTargetTriple, aot_cpu.c_str(),
+				aot_features.c_str(), TargetOptions(),
+				Reloc::PIC_);
+#else
+			auto targetMachine = target->createTargetMachine(
+				defaultTargetTripleStr, aot_cpu.c_str(),
+				aot_features.c_str(), TargetOptions(),
+				Reloc::PIC_);
+#endif
 			if (!targetMachine) {
 				SPDLOG_ERROR("Unable to create target machine");
 				throw std::runtime_error(
@@ -482,7 +515,19 @@ llvm_bpf_jit_context::create_and_initialize_lljit_instance()
 		}
 	}
 #endif
-	auto jit_err = LLJITBuilder().create();
+	auto [target_cpu, target_features] = get_target_cpu_and_features();
+	llvm::orc::JITTargetMachineBuilder jtm_builder(
+		llvm::Triple(llvm::sys::getProcessTriple()));
+	jtm_builder.setCPU(target_cpu);
+	if (!target_features.empty()) {
+		jtm_builder.setFeatures(target_features);
+	}
+	jtm_builder.setRelocationModel(llvm::Reloc::PIC_);
+	jtm_builder.setCodeModel(llvm::CodeModel::Small);
+	auto jit_err = LLJITBuilder()
+					   .setJITTargetMachineBuilder(
+						   std::move(jtm_builder))
+					   .create();
 	if (!jit_err) {
 		exitOnErr(jit_err.takeError());
 		return std::make_tuple(nullptr, std::vector<std::string>{},
@@ -641,9 +686,15 @@ createNVPTXTargetMachine(const char *target_cpu)
 
 	llvm::TargetOptions options;
 	options.FloatABIType = llvm::FloatABI::Default;
+#if LLVM_VERSION_MAJOR >= 22
+	auto result = std::unique_ptr<llvm::TargetMachine>(
+		target->createTargetMachine(triple, target_cpu, "",
+					    options, llvm::Reloc::Static));
+#else
 	auto result = std::unique_ptr<llvm::TargetMachine>(
 		target->createTargetMachine(triple.str(), target_cpu, "",
 					    options, llvm::Reloc::Static));
+#endif
 	return result;
 }
 std::optional<std::string>
@@ -732,9 +783,15 @@ createSPIRVTargetMachine(const char *target_cpu)
 
 	llvm::TargetOptions options;
 	options.FloatABIType = llvm::FloatABI::Default;
+#if LLVM_VERSION_MAJOR >= 22
+	auto result = std::unique_ptr<llvm::TargetMachine>(
+		target->createTargetMachine(triple, target_cpu, "",
+					    options, llvm::Reloc::Static));
+#else
 	auto result = std::unique_ptr<llvm::TargetMachine>(
 		target->createTargetMachine(triple.str(), target_cpu, "",
 					    options, llvm::Reloc::Static));
+#endif
 	return result;
 }
 
