@@ -517,7 +517,7 @@ llvm_bpf_jit_context::create_and_initialize_lljit_instance()
 #endif
 	auto [target_cpu, target_features] = get_target_cpu_and_features();
 	llvm::orc::JITTargetMachineBuilder jtm_builder(
-		llvm::Triple(llvm::sys::getProcessTriple()));
+		llvm::Triple{llvm::sys::getProcessTriple()});
 	jtm_builder.setCPU(target_cpu);
 	if (!target_features.empty()) {
 		jtm_builder.setFeatures(target_features);
